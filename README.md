@@ -11,6 +11,7 @@ historico em SQLite e exporta JSON/CSV.
 - Remote OK API
 - We Work Remotely RSS
 - Himalayas Remote Jobs API
+- Workana busca publica de projetos
 
 ## Como rodar
 
@@ -144,6 +145,7 @@ Rodar so uma fonte:
 
 ```powershell
 python scraper.py run --source remotive
+python scraper.py run --source workana
 ```
 
 Voce pode repetir `--source`:
@@ -154,8 +156,8 @@ python scraper.py run --source remotive --source himalayas
 
 ## Observacoes
 
-- O scraper usa APIs/RSS publicos e evita depender de HTML fragil de
-  marketplaces.
+- O scraper usa APIs/RSS publicos quando disponiveis. No Workana, ele le o
+  JSON inicial exposto na pagina publica de busca de projetos.
 - Algumas fontes exigem atribuicao/link de volta. Por isso o resultado sempre
   mantem a fonte e o link original.
 - A busca nao substitui candidatura manual: ela serve para descobrir boas

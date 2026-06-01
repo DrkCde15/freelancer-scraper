@@ -26,6 +26,7 @@ import ssl
 import sys
 import time
 from typing import Any, Callable, Iterable, Optional
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,7 +36,7 @@ import xml.etree.ElementTree as ET
 APP_NAME = "freela-scraper"
 USER_AGENT = (
     "freela-scraper/1.0 "
-    "(personal job-search bot; uses public APIs/RSS with attribution)"
+    "(personal job-search bot; uses public job pages/APIs/RSS with attribution)"
 )
 
 DEFAULT_KEYWORDS = [
@@ -140,6 +141,22 @@ class _HTMLTextExtractor(HTMLParser):
         return " ".join(self._chunks)
 
 
+class _WorkanaInitialResultsParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.results_initials = ""
+
+    def handle_starttag(
+        self,
+        tag: str,
+        attrs: list[tuple[str, Optional[str]]],
+    ) -> None:
+        if tag != "search" or self.results_initials:
+            return
+        attr_map = {name: value or "" for name, value in attrs}
+        self.results_initials = attr_map.get(":results-initials", "")
+
+
 def strip_html(value: str) -> str:
     if not value:
         return ""
@@ -154,6 +171,14 @@ def strip_html(value: str) -> str:
 
 def normalize_space(value: str) -> str:
     return re.sub(r"\s+", " ", value or "").strip()
+
+
+def fold_accents(value: str) -> str:
+    return (
+        unicodedata.normalize("NFKD", value or "")
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
 
 
 def load_env_file(path: Path = DEFAULT_ENV_PATH) -> None:
@@ -594,11 +619,212 @@ def source_himalayas(config: SearchConfig) -> list[Job]:
     return jobs
 
 
+WORKANA_BASE_URL = "https://www.workana.com/jobs"
+WORKANA_LANGUAGES = "pt,en,es"
+WORKANA_COUNTRY_ALIASES = {
+    "BRASIL": "BR",
+    "BRAZIL": "BR",
+}
+
+
+def source_workana(config: SearchConfig) -> list[Job]:
+    keywords = parse_terms(config.keywords)
+    query = "python" if "python" in keywords else keywords[0]
+    skill = workana_skill_slug(query)
+    if not skill:
+        return []
+
+    target = max(config.per_source_limit, 1)
+    pages_to_fetch = max(1, min(5, (target + 19) // 20))
+    jobs: list[Job] = []
+    country = normalize_workana_country(config.country)
+
+    for page in range(1, pages_to_fetch + 1):
+        params: dict[str, Any] = {
+            "category": "it-programming",
+            "language": WORKANA_LANGUAGES,
+            "skills": skill,
+            "page": page,
+        }
+        if country:
+            params["country"] = country
+
+        try:
+            body = http_get_bytes(WORKANA_BASE_URL, params=params)
+        except ScraperError:
+            if jobs:
+                break
+            raise
+
+        page_jobs = parse_workana_results(body.decode("utf-8", errors="replace"))
+        if not page_jobs:
+            break
+        jobs.extend(page_jobs)
+        if len(jobs) >= target:
+            break
+
+    return jobs[:target]
+
+
+def workana_skill_slug(term: str) -> str:
+    folded = fold_accents(term.lower())
+    return re.sub(r"[^a-z0-9]+", "-", folded).strip("-")
+
+
+def normalize_workana_country(country: Optional[str]) -> Optional[str]:
+    if not country:
+        return None
+    normalized = fold_accents(country).strip().upper()
+    return WORKANA_COUNTRY_ALIASES.get(normalized, normalized)
+
+
+def parse_workana_results(page_html: str) -> list[Job]:
+    payload = extract_workana_results_payload(page_html)
+    results = payload.get("results", []) if isinstance(payload, dict) else []
+    jobs: list[Job] = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        job = workana_item_to_job(item)
+        if job.title and job.url:
+            jobs.append(job)
+    return jobs
+
+
+def extract_workana_results_payload(page_html: str) -> dict[str, Any]:
+    parser = _WorkanaInitialResultsParser()
+    try:
+        parser.feed(page_html)
+    except Exception:
+        pass
+
+    raw_payload = parser.results_initials
+    if not raw_payload:
+        match = re.search(r":results-initials='([^']+)'", page_html)
+        raw_payload = match.group(1) if match else ""
+
+    if not raw_payload:
+        raise ScraperError("Workana page did not include initial results")
+
+    try:
+        payload = json.loads(html.unescape(raw_payload))
+    except json.JSONDecodeError as exc:
+        raise ScraperError("Workana returned invalid initial results") from exc
+
+    if not isinstance(payload, dict):
+        raise ScraperError("Workana returned unexpected initial results")
+    return payload
+
+
+def workana_item_to_job(item: dict[str, Any]) -> Job:
+    slug = normalize_space(str(item.get("slug") or ""))
+    title_html = str(item.get("title") or "")
+    title = workana_title_from_html(title_html)
+    url = workana_url_from_title(title_html, slug)
+    description = strip_html(
+        item.get("description") or item.get("shortDescription") or ""
+    )
+    client_country = strip_html(str(item.get("country") or ""))
+    location = "Remote"
+    if client_country:
+        location = f"Remote; client: {client_country}"
+
+    job_type = "freelance, hourly" if item.get("isHourly") else "freelance, fixed-price"
+    tags = [
+        normalize_space(str(skill.get("anchorText") or ""))
+        for skill in item.get("skills") or []
+        if isinstance(skill, dict) and skill.get("anchorText")
+    ]
+
+    return Job(
+        source="Workana",
+        source_id=slug or normalize_url(url),
+        title=title,
+        company=normalize_space(str(item.get("authorName") or "")),
+        url=url,
+        apply_url=url,
+        location=location,
+        job_type=job_type,
+        salary=normalize_space(str(item.get("budget") or "")),
+        published_at=parse_workana_datetime(
+            item.get("postedDate") or item.get("publishedDate")
+        ),
+        description=description,
+        tags=tags,
+    )
+
+
+def workana_title_from_html(value: str) -> str:
+    text = html.unescape(value or "")
+    match = re.search(r"\btitle=(['\"])(.*?)\1", text, flags=re.DOTALL)
+    if match:
+        return normalize_space(html.unescape(match.group(2)))
+    return strip_html(text)
+
+
+def workana_url_from_title(value: str, slug: str) -> str:
+    text = html.unescape(value or "")
+    match = re.search(r"\bhref=(['\"])(.*?)\1", text, flags=re.DOTALL)
+    href = html.unescape(match.group(2)) if match else ""
+    if href == "#":
+        href = ""
+    if not href and slug:
+        href = f"/job/{slug}"
+    return urllib.parse.urljoin("https://www.workana.com", href)
+
+
+def parse_workana_datetime(
+    value: Any,
+    now: Optional[dt.datetime] = None,
+) -> Optional[str]:
+    text = normalize_space(strip_html(str(value or "")))
+    if not text:
+        return None
+
+    folded = fold_accents(text).lower()
+    folded = re.sub(r"^(publicado|published|posted)(\s+on)?\s*:?\s*", "", folded)
+
+    reference = now or dt.datetime.now(dt.timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=dt.timezone.utc)
+    else:
+        reference = reference.astimezone(dt.timezone.utc)
+
+    if any(term in folded for term in ("agora", "hoje", "today", "just now")):
+        return reference.isoformat()
+    if any(term in folded for term in ("ontem", "ayer", "yesterday")):
+        return (reference - dt.timedelta(days=1)).isoformat()
+
+    match = re.search(r"(\d+)\s+([a-z]+)", folded)
+    if not match:
+        return parse_iso_datetime(value)
+
+    amount = int(match.group(1))
+    unit = match.group(2)
+    if unit.startswith("min") or unit in {"m"}:
+        delta = dt.timedelta(minutes=amount)
+    elif unit.startswith(("hora", "hour")) or unit in {"h", "hr", "hrs"}:
+        delta = dt.timedelta(hours=amount)
+    elif unit.startswith(("dia", "day")) or unit in {"d"}:
+        delta = dt.timedelta(days=amount)
+    elif unit.startswith(("semana", "week")) or unit in {"w"}:
+        delta = dt.timedelta(weeks=amount)
+    elif unit.startswith(("mes", "month")):
+        delta = dt.timedelta(days=amount * 30)
+    elif unit.startswith(("ano", "year")):
+        delta = dt.timedelta(days=amount * 365)
+    else:
+        return parse_iso_datetime(value)
+
+    return (reference - delta).isoformat()
+
+
 SOURCE_FETCHERS: dict[str, Callable[[SearchConfig], list[Job]]] = {
     "remotive": source_remotive,
     "remoteok": source_remoteok,
     "wwr": source_weworkremotely,
     "himalayas": source_himalayas,
+    "workana": source_workana,
 }
 
 
